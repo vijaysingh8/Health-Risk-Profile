@@ -1,127 +1,56 @@
 
-// import Tesseract from "tesseract.js";
+import Tesseract from "tesseract.js";
+import { aiNormalizeAnswers } from "./aiNormalize.service.js";
 
-// /**
-//  * Extract text from image buffer using OCR and convert to answers object
-//  */
-// export const ocrFromBuffer = async (buffer) => {
-//   try {
-//     const { data } = await Tesseract.recognize(buffer, "eng", {
-//       logger: (m) => console.log("OCR progress:", m),
-//     });
-
-//     const text = data.text;
-//     console.log("OCR raw text:", text);
-
-//     // Parse text into key-value answers
-//     const answers = parseOCRTextToAnswers(text);
-
-//     return {
-//       answers,
-//       missing_fields: Object.entries(answers)
-//         .filter(([_, v]) => !v)
-//         .map(([k]) => k),
-//       confidence: 0.88, // can be improved based on Tesseract confidence
-//     };
-//   } catch (error) {
-//     console.error("OCR failed:", error);
-//     return { answers: {}, missing_fields: [], confidence: 0 };
-//   }
-// };
-
-// /**
-//  * Parse raw OCR text into structured answers
-//  * Expected OCR format:
-//  * Age: 42
-//  * Smoker: yes
-//  * Exercise: rarely
-//  * Diet: high sugar
-//  */
-// export const parseOCRTextToAnswers = (text) => {
-//   const lines = text.split("\n");
-//   const answers = {};
-
-//   lines.forEach((line) => {
-//     const [key, ...rest] = line.split(":");
-//     if (!key || rest.length === 0) return;
-
-//     const value = rest.join(":").trim().toLowerCase();
-//     const normalizedKey = key.trim().toLowerCase();
-
-//     switch (normalizedKey) {
-//       case "age":
-//         answers.age = parseInt(value) || null;
-//         break;
-//       case "smoker":
-//         answers.smoker = value === "yes" || value === "true";
-//         break;
-//       case "exercise":
-//         answers.exercise = value;
-//         break;
-//       case "diet":
-//         answers.diet = value;
-//         break;
-//       default:
-//         break;
-//     }
-//   });
-
-//   return answers;
-// };
-import { createWorker } from "tesseract.js";
-
-// Synonym maps for noisy inputs
+// --- Exercise & Diet variant maps ---
 const exerciseMap = {
   "rare": "low",
   "rarely": "low",
-  "occasional": "low",
+  "occasionally": "low",
   "raerly": "low",
   "regular": "regular",
   "frequent": "regular",
-  "daily": "regular"
+  "daily": "regular",
 };
 
 const dietMap = {
   "high sugar": "poor",
   "sugar": "poor",
   "poor diet": "poor",
+  "high sugaar": "poor",
   "balanced": "good",
   "healthy": "good",
   "good diet": "good",
-  "high sugaar": "poor" // handle OCR typo
 };
 
-export const ocrFromBuffer = async (buffer) => {
-  const worker = createWorker({
-    logger: (m) => console.log("OCR progress:", m),
-  });
+// --- Local fallback normalization ---
+const localNormalize = (answers) => {
+  const normalized = {};
+  for (const key of Object.keys(answers)) {
+    const val = answers[key];
+    const v = val?.toString().trim().toLowerCase();
 
-  try {
-    await worker.load();
-    await worker.loadLanguage("eng");
-    await worker.initialize("eng");
-    const { data } = await worker.recognize(buffer);
-    await worker.terminate();
-
-    const text = data.text || "";
-    console.log("OCR raw text:", text);
-
-    let answers = parseOCRTextToAnswers(text);
-    answers = normalizeAnswers(answers);
-
-    return {
-      answers,
-      missing_fields: Object.entries(answers)
-        .filter(([_, v]) => !v)
-        .map(([k]) => k),
-      confidence: 0.88,
-    };
-  } catch (err) {
-    console.error("OCR failed:", err);
-    return { answers: {}, missing_fields: [], confidence: 0 };
+    switch (key.toLowerCase()) {
+      case "exercise":
+        normalized.exercise = exerciseMap[v] || v;
+        break;
+      case "diet":
+        normalized.diet = dietMap[v] || v;
+        break;
+      case "smoker":
+        normalized.smoker = ["yes", "true", "y"].includes(v);
+        break;
+      case "age":
+        normalized.age = parseInt(v) || null;
+        break;
+      default:
+        normalized[key.toLowerCase()] = v;
+    }
   }
+  return normalized;
 };
 
+// --- Parse OCR text into structured answers ---
 export const parseOCRTextToAnswers = (text) => {
   const lines = text.split("\n");
   const answers = {};
@@ -138,45 +67,57 @@ export const parseOCRTextToAnswers = (text) => {
         answers.age = parseInt(value) || null;
         break;
       case "smoker":
-        answers.smoker = value === "yes" || value === "true";
+        answers.smoker = ["yes", "true", "y"].includes(value);
         break;
       case "exercise":
-        answers.exercise = value;
+      case "physical activity":
+        answers.exercise = exerciseMap[value] || value;
         break;
       case "diet":
-        answers.diet = value;
+      case "food":
+        answers.diet = dietMap[value] || value;
         break;
       default:
-        break;
+        answers[normalizedKey] = value;
     }
   });
 
   return answers;
 };
 
-// Normalize values using synonym maps
-export const normalizeAnswers = (answers) => {
-  const normalized = {};
-  for (const [key, value] of Object.entries(answers)) {
-    const k = key.toLowerCase();
-    const v = value?.toString().trim().toLowerCase();
+// --- OCR from buffer ---
+export const ocrFromBuffer = async (buffer) => {
+  let confidence = 0.88; // default
 
-    switch (k) {
-      case "exercise":
-        normalized.exercise = exerciseMap[v] || v;
-        break;
-      case "diet":
-        normalized.diet = dietMap[v] || v;
-        break;
-      case "smoker":
-        normalized.smoker = v === "yes" || v === "true";
-        break;
-      case "age":
-        normalized.age = parseInt(v) || null;
-        break;
-      default:
-        normalized[k] = v;
+  try {
+    // Tesseract OCR
+    const { data } = await Tesseract.recognize(buffer, "eng", {
+      logger: (m) => console.log("OCR progress:", m.status, m.progress),
+    });
+
+    const text = data.text || "";
+    console.log("OCR raw text:", text);
+
+    // Parse text
+    let answers = parseOCRTextToAnswers(text);
+
+    // Normalize answers with AI (Gemini) and fallback
+    try {
+      answers = await aiNormalizeAnswers(answers);
+    } catch (err) {
+      console.warn("AI normalization failed, using local fallback:", err.message);
+      answers = localNormalize(answers);
+      confidence = 0.7; // lower confidence when using fallback
     }
+
+    // Detect missing fields
+    const missing_fields = Object.entries(answers)
+      .filter(([_, v]) => v === null || v === undefined || v === "")
+      .map(([k]) => k);
+
+    return { answers, missing_fields, confidence };
+  } catch (err) {
+    console.error("OCR failed:", err);
+    return { answers: {}, missing_fields: [], confidence: 0 };
   }
-  return normalized;
 };
